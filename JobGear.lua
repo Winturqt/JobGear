@@ -1,6 +1,6 @@
 _addon.name = 'JobGear'
 _addon.author = 'Wintur'
-_addon.version = '1.2.1'
+_addon.version = '1.2.2'
 _addon.commands = {'jobgear', 'jg'}
 
 local res = require('resources')
@@ -570,6 +570,7 @@ local po = {
     mode = nil,      -- 'store' | 'retrieve'
     store_ids = {},
     retrieve_ids = {},
+    requested_ids = {}, -- item_id -> slip_id actually requested during this retrieve trade
     last_update = nil,
     return_slips = {}, -- slip_id -> origin_bag
     on_done = nil,
@@ -581,6 +582,7 @@ local function reset_porter()
     po.mode = nil
     po.store_ids = {}
     po.retrieve_ids = {}
+    po.requested_ids = {}
     po.last_update = nil
     po.on_done = nil
     po.started_at = 0
@@ -913,15 +915,8 @@ local function handle_porter_menu(data, update)
                         if item_id and po.retrieve_ids[item_id] then
                             if update and bit_pos == update:unpack('I', 0x2A + 1) then
                                 po.retrieve_ids[item_id] = nil
-                                log_add_retrieved(item_id, slip_id)
-                                if run then
-                                    run.stats.retrieved_slips = run.stats.retrieved_slips + 1
-                                    run.just_retrieved[item_id] = true
-                                    if run.slip_ret_groups and run.slip_ret_groups[run.slip_ret_gidx] then
-                                        run.slip_ret_groups[run.slip_ret_gidx].ids[item_id] = nil
-                                    end
-                                end
                             else
+                                po.requested_ids[item_id] = slip_id
                                 return po_inject_option(npc_id, npc_index, zone_id, menu_id, option_index, 1)
                             end
                         end
@@ -1060,11 +1055,21 @@ windower.register_event('prerender', function()
                     run.just_retrieved = {}
                     po.mode = 'retrieve'
                     po.retrieve_ids = wf.item_ids
+                    po.requested_ids = {}
+                    local req_ref = po.requested_ids
                     po.on_done = function()
                         if not run then return end
-                        move_retrieved_to_wardrobes(run.just_retrieved, run.plan.wardrobes)
-                        run.just_retrieved = {}
                         local grp = run.slip_ret_groups and run.slip_ret_groups[run.slip_ret_gidx]
+                        local newly_got = {}
+                        for iid, sid in pairs(req_ref) do
+                            if find_item_slot_in_bag(0, iid) then
+                                log_add_retrieved(iid, sid)
+                                newly_got[iid] = true
+                                run.stats.retrieved_slips = run.stats.retrieved_slips + 1
+                                if grp then grp.ids[iid] = nil end
+                            end
+                        end
+                        move_retrieved_to_wardrobes(newly_got, run.plan.wardrobes)
                         local more = grp ~= nil and next(grp.ids) ~= nil
                         if not more then
                             run.slip_ret_gidx = run.slip_ret_gidx + 1
