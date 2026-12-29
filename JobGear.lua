@@ -1,6 +1,6 @@
 _addon.name = 'JobGear'
 _addon.author = 'Wintur'
-_addon.version = '1.1.0'
+_addon.version = '1.2.0'
 _addon.commands = {'jobgear', 'jg'}
 
 local res = require('resources')
@@ -38,6 +38,7 @@ end
 
 local defaults = {
     move_delay = 0.25,
+    porter_delay = 1.0,
     move_retrieved_to_wardrobe = true,
     always_keep = {
         'Warp Ring',
@@ -145,6 +146,75 @@ local function resolve_equippable_ids(name)
 end
 
 -- ============================================================================
+-- Persistent retrieved-gear log (per character, used as store template)
+-- ============================================================================
+
+local function ensure_data_dir()
+    local dir = windower.addon_path .. 'data'
+    if windower.dir_exists and not windower.dir_exists(dir) then
+        windower.create_dir(dir)
+    end
+    return dir
+end
+
+local function retrieved_log_path()
+    local p = windower.ffxi.get_player()
+    local cname = ((p and p.name) or 'default'):gsub('[^%w_%-]', '')
+    return ensure_data_dir() .. '/retrieved_' .. cname .. '.txt'
+end
+
+-- Returns map: item_id -> slip_id
+local function load_retrieved_log()
+    local out = {}
+    local f = io.open(retrieved_log_path(), 'r')
+    if not f then return out end
+    for line in f:lines() do
+        local iid, sid = line:match('^%s*(%d+)%s*=%s*(%d+)')
+        if iid and sid then
+            out[tonumber(iid)] = tonumber(sid)
+        end
+    end
+    f:close()
+    return out
+end
+
+local function save_retrieved_log(map)
+    local lines = { '# JobGear retrieved items log (item_id=slip_id) - used as store template on next job swap' }
+    local entries = {}
+    for iid, sid in pairs(map or {}) do
+        entries[#entries + 1] = { id = iid, sid = sid, name = item_name(iid) }
+    end
+    table.sort(entries, function(a, b) return a.name < b.name end)
+    for _, e in ipairs(entries) do
+        lines[#lines + 1] = ('%d=%d # %s'):format(e.id, e.sid, e.name)
+    end
+    local f = io.open(retrieved_log_path(), 'w')
+    if f then
+        f:write(table.concat(lines, '\n') .. '\n')
+        f:close()
+    end
+end
+
+local function log_add_retrieved(item_id, slip_id)
+    if not item_id or not slip_id then return end
+    local m = load_retrieved_log()
+    m[item_id] = slip_id
+    save_retrieved_log(m)
+end
+
+local function log_remove_stored(item_ids)
+    local m = load_retrieved_log()
+    local changed = false
+    for iid in pairs(item_ids or {}) do
+        if m[iid] then
+            m[iid] = nil
+            changed = true
+        end
+    end
+    if changed then save_retrieved_log(m) end
+end
+
+-- ============================================================================
 -- Bag helpers
 -- ============================================================================
 
@@ -202,7 +272,6 @@ local function resolve_job_lua(job_arg)
     local player = windower.ffxi.get_player()
     local pname = player and player.name or ''
 
-    -- 1. Check explicit per-job override in settings.xml
     if type(settings.job_files) == 'table' then
         local ov = settings.job_files[job] or settings.job_files[job:lower()]
         if type(ov) == 'string' and ov ~= '' then
@@ -211,7 +280,6 @@ local function resolve_job_lua(job_arg)
         end
     end
 
-    -- 2. Standard GearSwap naming order
     local candidates = {}
     if pname ~= '' then
         candidates[#candidates + 1] = data_dir .. pname .. '_' .. job .. '.lua'
@@ -261,7 +329,6 @@ local function parse_gearswap_file(path, visited, wanted_ids, found_names)
 
     local cleaned = strip_lua_comments(raw)
 
-    -- Follow local include('...') sidecar files in GearSwap/data/
     local data_dir = get_gearswap_data_dir()
     for inc in cleaned:gmatch("include%s*%(%s*['\"]([^'\"]+)['\"]%s*%)") do
         local inc_low = inc:lower()
@@ -356,21 +423,31 @@ local function is_item_slip_storable(it, slip_id)
 end
 
 -- ============================================================================
--- Planning (Porter Moogle items ONLY)
+-- Planning (Porter Moogle items ONLY, using retrieved log as store template)
 -- ============================================================================
 
+-- mode:
+--   'both'     : store logged retrieved items not needed by <JOB> + retrieve <JOB> from Porter Moogle
+--   'retrieve' : retrieve <JOB> from Porter Moogle only
+--   'return'   : store ALL logged retrieved items back to Porter Moogle (no job Lua needed)
+--   'storeall' : sweep ALL unused slip-storable items in bags/wardrobes (not just logged ones) for <JOB>
 local function build_plan(job_arg, mode)
-    -- mode: 'both' | 'retrieve' | 'store'
     mode = mode or 'both'
 
-    local lua_path = resolve_job_lua(job_arg)
-    if not lua_path then
-        return nil, 'Could not find GearSwap file for "' .. tostring(job_arg) .. '" in ' .. get_gearswap_data_dir()
+    local lua_path = nil
+    local wanted_ids, found_names = {}, {}
+    if mode ~= 'return' then
+        lua_path = resolve_job_lua(job_arg)
+        if not lua_path then
+            return nil, 'Could not find GearSwap file for "' .. tostring(job_arg) .. '" in ' .. get_gearswap_data_dir()
+        end
+        wanted_ids, found_names = parse_gearswap_file(lua_path)
+        add_always_keep(wanted_ids)
+    else
+        add_always_keep(wanted_ids)
     end
 
-    local wanted_ids, found_names = parse_gearswap_file(lua_path)
-    add_always_keep(wanted_ids)
-
+    local retrieved_log = load_retrieved_log()
     local owned_slips = find_owned_slips()
     local porter_near = find_porter_moogle() ~= nil
 
@@ -389,11 +466,26 @@ local function build_plan(job_arg, mode)
         end
     end
 
-    local owned_in_bags = {}
-    local slip_store_items = {}  -- unused slip-storable items to send TO Porter Moogle
-    local slip_retrieve_ids = {} -- needed items to pull FROM Porter Moogle
+    -- Clean up any retrieved_log entries that are ALREADY back on a slip
+    local already_back = {}
+    for iid in pairs(retrieved_log) do
+        if on_slip[iid] then already_back[iid] = true end
+    end
+    if next(already_back) then
+        log_remove_stored(already_back)
+        for iid in pairs(already_back) do retrieved_log[iid] = nil end
+    end
 
+    local owned_in_bags = {}
+    local equipped_skipped = {}   -- items we wanted to store, skipped because currently equipped/locked
+    local missing_slip_skipped = {} -- logged items whose slip isn't in an accessible bag
+    local slip_store_items = {}
+    local slip_retrieve_ids = {}
     local planned_store_id = {}
+
+    local use_template = (mode == 'both' or mode == 'return')
+    local sweep_all = (mode == 'storeall')
+
     for _, bid in ipairs(SCAN_BAGS) do
         local info = windower.ffxi.get_bag_info(bid)
         if info and info.enabled then
@@ -403,18 +495,27 @@ local function build_plan(job_arg, mode)
                     local it = items[s]
                     if type(it) == 'table' and it.id and it.id ~= 0 then
                         owned_in_bags[it.id] = true
-                        if (mode == 'both' or mode == 'store')
-                           and (it.status == nil or it.status == 0)
-                           and is_equippable(it.id)
-                           and not wanted_ids[it.id] then
-                            local sid = slip_id_for_item(it.id)
-                            if sid and owned_slips[sid] and not on_slip[it.id]
-                               and not planned_store_id[it.id]
-                               and is_item_slip_storable(it, sid) then
-                                planned_store_id[it.id] = true
-                                slip_store_items[#slip_store_items + 1] = {
-                                    id = it.id, bag = bid, slot = it.slot or s, slip_id = sid
-                                }
+
+                        local should_store = false
+                        if use_template then
+                            should_store = (retrieved_log[it.id] ~= nil) and not wanted_ids[it.id]
+                        elseif sweep_all then
+                            should_store = is_equippable(it.id) and not wanted_ids[it.id]
+                        end
+
+                        if should_store and not on_slip[it.id] and not planned_store_id[it.id] then
+                            local sid = retrieved_log[it.id] or slip_id_for_item(it.id)
+                            if sid and is_item_slip_storable(it, sid) then
+                                if (it.status or 0) ~= 0 then
+                                    equipped_skipped[it.id] = item_name(it.id)
+                                elseif not owned_slips[sid] then
+                                    missing_slip_skipped[it.id] = item_name(it.id) .. ' (' .. item_name(sid) .. ')'
+                                else
+                                    planned_store_id[it.id] = true
+                                    slip_store_items[#slip_store_items + 1] = {
+                                        id = it.id, bag = bid, slot = it.slot or s, slip_id = sid
+                                    }
+                                end
                             end
                         end
                     end
@@ -433,18 +534,23 @@ local function build_plan(job_arg, mode)
 
     local unique_count = 0
     for _ in pairs(found_names) do unique_count = unique_count + 1 end
+    local log_count = 0
+    for _ in pairs(retrieved_log) do log_count = log_count + 1 end
 
     return {
-        job = job_arg:upper(),
+        job = job_arg and job_arg:upper() or 'RETURN',
         mode = mode,
         lua_path = lua_path,
         unique_lua_items = unique_count,
+        log_count = log_count,
         wanted_ids = wanted_ids,
         wardrobes = get_unlocked_wardrobes(),
         owned_slips = owned_slips,
         porter_near = porter_near,
         slip_store_items = slip_store_items,
         slip_retrieve_ids = slip_retrieve_ids,
+        equipped_skipped = equipped_skipped,
+        missing_slip_skipped = missing_slip_skipped,
     }
 end
 
@@ -544,7 +650,7 @@ local function advance_run()
     if not run then return end
     local r = run
 
-    -- PHASE 1: Store unused slip-storable items to Porter Moogle
+    -- PHASE 1: Store items onto Porter Moogle slips
     if r.phase == 'slip_store' then
         if not r.slip_store_groups then
             r.slip_store_groups = {}
@@ -558,7 +664,7 @@ local function advance_run()
             end
             r.slip_store_gidx = 1
             if #r.slip_store_groups > 0 then
-                log_msg(('Storing %d unused piece(s) onto Porter Moogle slip(s)...'):format(#r.plan.slip_store_items))
+                log_msg(('Storing %d piece(s) onto Porter Moogle slip(s)...'):format(#r.plan.slip_store_items))
             end
         end
 
@@ -746,6 +852,23 @@ local function advance_run()
         local st = r.stats
         log_ok(('Done (%s): stored %d to Porter Moogle, retrieved %d from Porter Moogle.'):format(
             r.plan.job, st.stored_slips, st.retrieved_slips))
+
+        local eq_list = {}
+        for _, nm in pairs(r.plan.equipped_skipped or {}) do eq_list[#eq_list + 1] = nm end
+        if #eq_list > 0 then
+            table.sort(eq_list)
+            log_err(('Skipped %d equipped item(s) (unequip/swap job & re-run): %s'):format(
+                #eq_list, table.concat(eq_list, ', ')))
+        end
+
+        local ms_list = {}
+        for _, nm in pairs(r.plan.missing_slip_skipped or {}) do ms_list[#ms_list + 1] = nm end
+        if #ms_list > 0 then
+            table.sort(ms_list)
+            log_err(('Skipped %d item(s) (slip not in accessible bag): %s'):format(
+                #ms_list, table.concat(ms_list, ', ')))
+        end
+
         run = nil
     end
 end
@@ -786,6 +909,7 @@ local function handle_porter_menu(data, update)
                         if item_id and po.retrieve_ids[item_id] then
                             if update and bit_pos == update:unpack('I', 0x2A + 1) then
                                 po.retrieve_ids[item_id] = nil
+                                log_add_retrieved(item_id, slip_id)
                                 if run then
                                     run.stats.retrieved_slips = run.stats.retrieved_slips + 1
                                     run.just_retrieved[item_id] = true
@@ -812,6 +936,7 @@ end
 windower.register_event('incoming chunk', function(id, data)
     if po.state == 0 then return nil end
 
+    local delay = tonumber(settings.porter_delay) or 1.0
     if id == 0x034 and po.state == 1 then
         return handle_porter_menu(data, nil)
     elseif id == 0x05C and po.state == 2 then
@@ -821,7 +946,7 @@ windower.register_event('incoming chunk', function(id, data)
         if po.state == 3 then
             local cb = po.on_done
             reset_porter()
-            if cb then coroutine.schedule(cb, 0.4) end
+            if cb then coroutine.schedule(cb, delay) end
         elseif po.state == 2 and data:byte(5) == 2 then
             local last34 = windower.packets.last_incoming(0x34)
             if last34 then
@@ -832,7 +957,7 @@ windower.register_event('incoming chunk', function(id, data)
                     po_inject_option(npc_id, npc_index, zone_id, menu_id, 0x40000000, 0)
                     local cb = po.on_done
                     reset_porter()
-                    if cb then coroutine.schedule(cb, 0.4) end
+                    if cb then coroutine.schedule(cb, delay) end
                 end
             end
         end
@@ -883,11 +1008,13 @@ windower.register_event('prerender', function()
         if wf.kind == 'slip_store_trade' then
             local all_ready = slip_slot ~= nil
             local trade_slots = slip_slot and { slip_slot } or {}
+            local ready_ids = {}
             local count_ready = 0
             for iid in pairs(wf.item_ids) do
                 local islot = find_item_slot_in_bag(0, iid)
                 if islot then
                     trade_slots[#trade_slots + 1] = islot
+                    ready_ids[iid] = true
                     count_ready = count_ready + 1
                 else
                     all_ready = false
@@ -899,12 +1026,21 @@ windower.register_event('prerender', function()
                 local npc = find_porter_moogle()
                 if npc and slip_slot and count_ready > 0 then
                     po.mode = 'store'
-                    po.store_ids = wf.item_ids
+                    po.store_ids = ready_ids
                     po.on_done = function()
-                        if run then
-                            run.stats.stored_slips = run.stats.stored_slips + count_ready
-                            advance_run()
+                        if not run then return end
+                        -- Only remove from retrieved log if the item actually left Inventory
+                        local confirmed = {}
+                        local confirmed_n = 0
+                        for iid in pairs(ready_ids) do
+                            if not find_item_slot_in_bag(0, iid) then
+                                confirmed[iid] = true
+                                confirmed_n = confirmed_n + 1
+                            end
                         end
+                        log_remove_stored(confirmed)
+                        run.stats.stored_slips = run.stats.stored_slips + confirmed_n
+                        advance_run()
                     end
                     po_trade_npc(npc, trade_slots)
                 else
@@ -946,13 +1082,11 @@ end)
 -- ============================================================================
 
 local function write_preview_log(plan)
-    local dir = windower.addon_path .. 'data'
-    if windower.dir_exists and not windower.dir_exists(dir) then
-        windower.create_dir(dir)
-    end
+    local dir = ensure_data_dir()
     local lines = {}
     lines[#lines + 1] = ('JobGear Porter Preview for %s (%s)'):format(plan.job, os.date('%Y-%m-%d %H:%M:%S'))
-    lines[#lines + 1] = ('GearSwap file: %s (%d unique equippable items)'):format(plan.lua_path, plan.unique_lua_items)
+    lines[#lines + 1] = ('GearSwap file: %s (%d unique equippable items)'):format(tostring(plan.lua_path), plan.unique_lua_items)
+    lines[#lines + 1] = ('Retrieved log tracked items: %d'):format(plan.log_count)
     lines[#lines + 1] = ('Porter Moogle nearby: %s'):format(tostring(plan.porter_near))
     lines[#lines + 1] = ''
 
@@ -970,6 +1104,15 @@ local function write_preview_log(plan)
     lines[#lines + 1] = ('--- Retrieve from Porter Moogle (%d) ---'):format(#sret)
     for _, l in ipairs(sret) do lines[#lines + 1] = l end
 
+    local eq = {}
+    for _, nm in pairs(plan.equipped_skipped or {}) do eq[#eq + 1] = nm end
+    if #eq > 0 then
+        table.sort(eq)
+        lines[#lines + 1] = ''
+        lines[#lines + 1] = ('--- Skipped (Currently Equipped) (%d) ---'):format(#eq)
+        for _, nm in ipairs(eq) do lines[#lines + 1] = '  ' .. nm end
+    end
+
     local f = io.open(dir .. '/last_preview.txt', 'w')
     if f then f:write(table.concat(lines, '\n') .. '\n'); f:close() end
 end
@@ -981,11 +1124,16 @@ local function show_preview(job_arg)
 
     local ret_n = 0
     for _ in pairs(plan.slip_retrieve_ids) do ret_n = ret_n + 1 end
+    local eq_n = 0
+    for _ in pairs(plan.equipped_skipped or {}) do eq_n = eq_n + 1 end
 
-    log_ok(('Preview for %s (%d items in Lua) | Porter nearby: %s'):format(
-        plan.job, plan.unique_lua_items, plan.porter_near and 'YES' or 'NO'))
-    log_msg(('  Store to Porter Moogle:      %d piece(s)'):format(#plan.slip_store_items))
-    log_msg(('  Retrieve from Porter Moogle: %d piece(s)'):format(ret_n))
+    log_ok(('Preview for %s (%d Lua items, %d in retrieved log) | Porter nearby: %s'):format(
+        plan.job, plan.unique_lua_items, plan.log_count, plan.porter_near and 'YES' or 'NO'))
+    log_msg(('  Store to Porter Moogle (from log): %d piece(s)'):format(#plan.slip_store_items))
+    log_msg(('  Retrieve from Porter Moogle:       %d piece(s)'):format(ret_n))
+    if eq_n > 0 then
+        log_err(('  Equipped (cannot store until unequipped): %d piece(s)'):format(eq_n))
+    end
     log_msg('  Full list -> addons/JobGear/data/last_preview.txt')
 end
 
@@ -1004,6 +1152,12 @@ local function start_job(job_arg, mode)
 
     if #plan.slip_store_items == 0 and ret_n == 0 then
         log_ok(('Nothing to store or retrieve at the Porter Moogle for %s.'):format(plan.job))
+        local eq_list = {}
+        for _, nm in pairs(plan.equipped_skipped or {}) do eq_list[#eq_list + 1] = nm end
+        if #eq_list > 0 then
+            table.sort(eq_list)
+            log_err(('Note: %d logged item(s) are currently equipped: %s'):format(#eq_list, table.concat(eq_list, ', ')))
+        end
         return
     end
 
@@ -1036,9 +1190,12 @@ end
 
 local function print_help()
     log_ok('Commands (Porter Moogle only):')
-    log_msg('  //jg <JOB>              - Store unused slip gear & retrieve <JOB> Lua gear from Porter Moogle')
-    log_msg('  //jg get <JOB>          - Retrieve ONLY <JOB> Lua gear from Porter Moogle')
-    log_msg('  //jg store <JOB>        - Store ONLY unused slip gear to Porter Moogle')
+    log_msg('  //jg <JOB>              - Store previously retrieved gear not in <JOB>.lua & retrieve <JOB> from Porter Moogle')
+    log_msg('  //jg get <JOB>          - Retrieve ONLY <JOB> Lua gear from Porter Moogle (and log it)')
+    log_msg('  //jg return             - Store ALL previously retrieved gear back to Porter Moogle')
+    log_msg('  //jg storeall <JOB>     - Sweep & store ALL unused slip-storable gear (not just logged)')
+    log_msg('  //jg log                - Show items currently tracked in your retrieved-gear log')
+    log_msg('  //jg clearlog           - Clear your retrieved-gear log')
     log_msg('  //jg preview <JOB>      - Dry-run (writes addons/JobGear/data/last_preview.txt)')
     log_msg('  //jg keep [item name]   - List or add an item to never store')
     log_msg('  //jg unkeep <item name> - Remove an item from always_keep')
@@ -1054,6 +1211,19 @@ local function handle_command(...)
         print_help()
     elseif cmd == 'stop' or cmd == 'cancel' then
         cancel_run('Stopped.')
+    elseif cmd == 'log' then
+        local m = load_retrieved_log()
+        local names = {}
+        for iid in pairs(m) do names[#names + 1] = item_name(iid) end
+        table.sort(names)
+        if #names == 0 then
+            log_msg('Retrieved-gear log is empty.')
+        else
+            log_ok(('Retrieved-gear log (%d item(s)): %s'):format(#names, table.concat(names, ', ')))
+        end
+    elseif cmd == 'clearlog' then
+        save_retrieved_log({})
+        log_ok('Cleared retrieved-gear log.')
     elseif cmd == 'preview' or cmd == 'check' or cmd == 'dry' then
         local job = get_default_job(args[2])
         if not job then log_err('Could not determine job.'); return end
@@ -1062,10 +1232,12 @@ local function handle_command(...)
         local job = get_default_job(args[2])
         if not job then log_err('Could not determine job.'); return end
         start_job(job, 'retrieve')
-    elseif cmd == 'store' or cmd == 'put' then
+    elseif cmd == 'return' or cmd == 'store' or cmd == 'put' then
+        start_job(nil, 'return')
+    elseif cmd == 'storeall' then
         local job = get_default_job(args[2])
         if not job then log_err('Could not determine job.'); return end
-        start_job(job, 'store')
+        start_job(job, 'storeall')
     elseif cmd == 'keep' then
         if #args < 2 then
             local list = {}
