@@ -35,6 +35,8 @@ A standalone Windower 4 addon for **Final Fantasy XI** that parses your GearSwap
 ## Configuration
 Settings are saved to `data/settings.xml` (auto-generated on first load):
 - `move_retrieved_to_wardrobe` (`true` by default): automatically moves newly retrieved gear from Inventory into unlocked Mog Wardrobes.
+- `unequip_before_run` (`true` by default): runs `//gs equip naked` before scanning/storing/retrieving so equipped pieces can be stored cleanly.
+- `unequip_delay` (`1.2`s by default): wait time after `//gs equip naked` before scanning bags.
 - `move_delay` (`0.25`s by default): pacing between item moves.
 - `porter_delay` (`1.0`s by default): pacing between consecutive Porter Moogle trades.
 - `always_keep`: items that will never be stored on slips.

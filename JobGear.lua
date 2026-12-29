@@ -1,6 +1,6 @@
 _addon.name = 'JobGear'
 _addon.author = 'Wintur'
-_addon.version = '1.2.0'
+_addon.version = '1.2.1'
 _addon.commands = {'jobgear', 'jg'}
 
 local res = require('resources')
@@ -39,6 +39,8 @@ end
 local defaults = {
     move_delay = 0.25,
     porter_delay = 1.0,
+    unequip_before_run = true,
+    unequip_delay = 1.2,
     move_retrieved_to_wardrobe = true,
     always_keep = {
         'Warp Ring',
@@ -559,6 +561,7 @@ end
 -- ============================================================================
 
 local run = nil
+local pending_start = false
 local move_queue = {}
 local move_last_t = 0
 
@@ -589,6 +592,7 @@ end
 
 local function cancel_run(reason)
     run = nil
+    pending_start = false
     move_queue = {}
     reset_porter()
     if reason then log_msg(reason) end
@@ -1137,13 +1141,8 @@ local function show_preview(job_arg)
     log_msg('  Full list -> addons/JobGear/data/last_preview.txt')
 end
 
-local function start_job(job_arg, mode)
-    mode = mode or 'both'
-    if run or #move_queue > 0 or po.state ~= 0 then
-        log_err('Already running. Wait for it to finish or run //jg stop.')
-        return
-    end
-
+local function execute_job(job_arg, mode)
+    pending_start = false
     local plan, err = build_plan(job_arg, mode)
     if not plan then log_err(err); return end
 
@@ -1180,6 +1179,37 @@ local function start_job(job_arg, mode)
         },
     }
     advance_run()
+end
+
+local function start_job(job_arg, mode)
+    mode = mode or 'both'
+    if run or pending_start or #move_queue > 0 or po.state ~= 0 then
+        log_err('Already running. Wait for it to finish or run //jg stop.')
+        return
+    end
+
+    -- Check Porter Moogle proximity up front so we don't unequip gear if you're not at a Porter Moogle
+    if not find_porter_moogle() then
+        log_err('Stand within 6 yalms of a Porter Moogle first.')
+        return
+    end
+
+    if settings.unequip_before_run ~= false then
+        pending_start = true
+        local wait_s = tonumber(settings.unequip_delay) or 1.2
+        log_msg('Unequipping gear (//gs equip naked)...')
+        windower.send_command('gs equip naked')
+        coroutine.schedule(function()
+            if not pending_start then return end
+            local ok, err = xpcall(function() execute_job(job_arg, mode) end, debug.traceback)
+            if not ok then
+                pending_start = false
+                log_err('Start error: ' .. tostring(err))
+            end
+        end, wait_s)
+    else
+        execute_job(job_arg, mode)
+    end
 end
 
 local function get_default_job(arg)
