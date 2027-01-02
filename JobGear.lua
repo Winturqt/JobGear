@@ -1,6 +1,6 @@
 _addon.name = 'JobGear'
 _addon.author = 'Wintur'
-_addon.version = '1.2.2'
+_addon.version = '1.3.1'
 _addon.commands = {'jobgear', 'jg'}
 
 local res = require('resources')
@@ -42,6 +42,7 @@ local defaults = {
     unequip_before_run = true,
     unequip_delay = 1.2,
     move_retrieved_to_wardrobe = true,
+    inv_wardrobe_threshold = 60,
     always_keep = {
         'Warp Ring',
         'Dim. Ring (Holla)',
@@ -219,6 +220,12 @@ end
 -- ============================================================================
 -- Bag helpers
 -- ============================================================================
+
+local function bag_count(bag_id)
+    local info = windower.ffxi.get_bag_info(bag_id)
+    if not info or not info.enabled then return 0 end
+    return info.count or 0
+end
 
 local function bag_free_space(bag_id)
     local info = windower.ffxi.get_bag_info(bag_id)
@@ -429,25 +436,43 @@ end
 -- ============================================================================
 
 -- mode:
---   'both'     : store logged retrieved items not needed by <JOB> + retrieve <JOB> from Porter Moogle
---   'retrieve' : retrieve <JOB> from Porter Moogle only
+--   'both'     : store logged retrieved items not needed by <JOB(s)> + retrieve <JOB(s)> from Porter Moogle
+--   'retrieve' : retrieve <JOB(s)> from Porter Moogle only
 --   'return'   : store ALL logged retrieved items back to Porter Moogle (no job Lua needed)
---   'storeall' : sweep ALL unused slip-storable items in bags/wardrobes (not just logged ones) for <JOB>
-local function build_plan(job_arg, mode)
+--   'storeall' : sweep ALL unused slip-storable items in bags/wardrobes (not just logged ones) for <JOB(s)>
+local function build_plan(job_args, mode)
     mode = mode or 'both'
 
-    local lua_path = nil
-    local wanted_ids, found_names = {}, {}
-    if mode ~= 'return' then
-        lua_path = resolve_job_lua(job_arg)
-        if not lua_path then
-            return nil, 'Could not find GearSwap file for "' .. tostring(job_arg) .. '" in ' .. get_gearswap_data_dir()
+    local job_list = {}
+    if type(job_args) == 'table' then
+        for _, j in ipairs(job_args) do
+            if type(j) == 'string' and j ~= '' then
+                job_list[#job_list + 1] = j:upper()
+            end
         end
-        wanted_ids, found_names = parse_gearswap_file(lua_path)
+    elseif type(job_args) == 'string' and job_args ~= '' then
+        job_list[1] = job_args:upper()
+    end
+
+    local lua_paths = {}
+    local visited, wanted_ids, found_names = {}, {}, {}
+    if mode ~= 'return' then
+        if #job_list == 0 then
+            return nil, 'No job specified.'
+        end
+        for _, j in ipairs(job_list) do
+            local lp = resolve_job_lua(j)
+            if not lp then
+                return nil, 'Could not find GearSwap file for "' .. tostring(j) .. '" in ' .. get_gearswap_data_dir()
+            end
+            lua_paths[#lua_paths + 1] = lp
+            parse_gearswap_file(lp, visited, wanted_ids, found_names)
+        end
         add_always_keep(wanted_ids)
     else
         add_always_keep(wanted_ids)
     end
+    local lua_path = #lua_paths > 0 and table.concat(lua_paths, ', ') or nil
 
     local retrieved_log = load_retrieved_log()
     local owned_slips = find_owned_slips()
@@ -540,7 +565,7 @@ local function build_plan(job_arg, mode)
     for _ in pairs(retrieved_log) do log_count = log_count + 1 end
 
     return {
-        job = job_arg and job_arg:upper() or 'RETURN',
+        job = (#job_list > 0) and table.concat(job_list, '+') or 'RETURN',
         mode = mode,
         lua_path = lua_path,
         unique_lua_items = unique_count,
@@ -571,6 +596,8 @@ local po = {
     store_ids = {},
     retrieve_ids = {},
     requested_ids = {}, -- item_id -> slip_id actually requested during this retrieve trade
+    start_inv_count = 0,
+    paused_for_inv = false,
     last_update = nil,
     return_slips = {}, -- slip_id -> origin_bag
     on_done = nil,
@@ -583,6 +610,8 @@ local function reset_porter()
     po.store_ids = {}
     po.retrieve_ids = {}
     po.requested_ids = {}
+    po.start_inv_count = 0
+    po.paused_for_inv = false
     po.last_update = nil
     po.on_done = nil
     po.started_at = 0
@@ -790,14 +819,13 @@ local function advance_run()
             return
         end
 
-        grp.tries = (grp.tries or 0) + 1
         local remaining = {}
         local rem_count = 0
         for iid in pairs(grp.ids) do
             remaining[iid] = true
             rem_count = rem_count + 1
         end
-        if rem_count == 0 or grp.tries > 4 then
+        if rem_count == 0 or (grp.stalls or 0) >= 3 then
             r.slip_ret_gidx = r.slip_ret_gidx + 1
             advance_run()
             return
@@ -902,7 +930,16 @@ local function handle_porter_menu(data, update)
         local npc_id = data:unpack('I', 0x04 + 1)
         local npc_index = data:unpack('H', 0x28 + 1)
 
-        if bag_free_space(0) > 0 then
+        local threshold = tonumber(settings.inv_wardrobe_threshold) or 60
+        local inv_info = windower.ffxi.get_bag_info(0)
+        local inv_max = (inv_info and inv_info.max) or 80
+        local inv_cnt = (inv_info and inv_info.count) or 0
+        local effective_cap = threshold
+        if po.start_inv_count >= threshold then
+            effective_cap = math.min(inv_max - 1, po.start_inv_count + 5)
+        end
+
+        if bag_free_space(0) > 0 and inv_cnt < effective_cap then
             local option_index = 0
             local stored_items = update and update:sub(5, 28) or data:sub(9, 32)
             local slip_number = data:unpack('I', 0x24 + 1) + 1
@@ -924,6 +961,8 @@ local function handle_porter_menu(data, update)
                     end
                 end
             end
+        elseif inv_cnt >= effective_cap then
+            po.paused_for_inv = true
         end
 
         po.state = 3
@@ -1056,21 +1095,34 @@ windower.register_event('prerender', function()
                     po.mode = 'retrieve'
                     po.retrieve_ids = wf.item_ids
                     po.requested_ids = {}
+                    po.start_inv_count = bag_count(0)
+                    po.paused_for_inv = false
                     local req_ref = po.requested_ids
                     po.on_done = function()
                         if not run then return end
                         local grp = run.slip_ret_groups and run.slip_ret_groups[run.slip_ret_gidx]
                         local newly_got = {}
+                        local got_n = 0
                         for iid, sid in pairs(req_ref) do
                             if find_item_slot_in_bag(0, iid) then
                                 log_add_retrieved(iid, sid)
                                 newly_got[iid] = true
+                                got_n = got_n + 1
                                 run.stats.retrieved_slips = run.stats.retrieved_slips + 1
                                 if grp then grp.ids[iid] = nil end
                             end
                         end
-                        move_retrieved_to_wardrobes(newly_got, run.plan.wardrobes)
                         local more = grp ~= nil and next(grp.ids) ~= nil
+                        if got_n > 0 then
+                            if grp then grp.stalls = 0 end
+                            if more and bag_count(0) >= (tonumber(settings.inv_wardrobe_threshold) or 60) then
+                                log_msg(('Inventory at %d/%d; moving %d retrieved piece(s) to wardrobes before continuing...'):format(
+                                    bag_count(0), (windower.ffxi.get_bag_info(0) or {}).max or 80, got_n))
+                            end
+                        else
+                            if grp then grp.stalls = (grp.stalls or 0) + 1 end
+                        end
+                        move_retrieved_to_wardrobes(newly_got, run.plan.wardrobes)
                         if not more then
                             run.slip_ret_gidx = run.slip_ret_gidx + 1
                         end
@@ -1223,19 +1275,39 @@ local function get_default_job(arg)
     return p and p.main_job or nil
 end
 
+local function parse_job_list(args, start_idx)
+    local jobs, seen = {}, {}
+    for i = start_idx, #args do
+        local raw = tostring(args[i] or '')
+        for token in raw:gmatch('[^,/+%s]+') do
+            local j = token:upper()
+            if j ~= '' and not seen[j] then
+                seen[j] = true
+                jobs[#jobs + 1] = j
+            end
+        end
+    end
+    if #jobs == 0 then
+        local def = get_default_job(nil)
+        if def then jobs[1] = def:upper() end
+    end
+    return jobs
+end
+
 local function print_help()
     log_ok('Commands (Porter Moogle only):')
-    log_msg('  //jg <JOB>              - Store previously retrieved gear not in <JOB>.lua & retrieve <JOB> from Porter Moogle')
-    log_msg('  //jg get <JOB>          - Retrieve ONLY <JOB> Lua gear from Porter Moogle (and log it)')
-    log_msg('  //jg return             - Store ALL previously retrieved gear back to Porter Moogle')
-    log_msg('  //jg storeall <JOB>     - Sweep & store ALL unused slip-storable gear (not just logged)')
-    log_msg('  //jg log                - Show items currently tracked in your retrieved-gear log')
-    log_msg('  //jg clearlog           - Clear your retrieved-gear log')
-    log_msg('  //jg preview <JOB>      - Dry-run (writes addons/JobGear/data/last_preview.txt)')
-    log_msg('  //jg keep [item name]   - List or add an item to never store')
-    log_msg('  //jg unkeep <item name> - Remove an item from always_keep')
-    log_msg('  //jg file <JOB> <file>  - Map a job to a custom GearSwap .lua filename')
-    log_msg('  //jg stop               - Cancel an in-progress run')
+    log_msg('  //jg <JOB> [JOB2 ...]       - Store logged gear not in listed job(s) & retrieve all listed job(s)')
+    log_msg('  //jg get <JOB> [JOB2 ...]   - Retrieve ONLY listed job(s) from Porter Moogle (keeps current gear out)')
+    log_msg('  //jg return                 - Store ALL previously retrieved gear back to Porter Moogle')
+    log_msg('  //jg storeall <JOB> [...]   - Sweep & store ALL unused slip-storable gear not in listed job(s)')
+    log_msg('  //jg log                    - Show items currently tracked in your retrieved-gear log')
+    log_msg('  //jg clearlog               - Clear your retrieved-gear log')
+    log_msg('  //jg preview <JOB> [...]    - Dry-run (writes addons/JobGear/data/last_preview.txt)')
+    log_msg('  //jg keep [item name]       - List or add an item to never store')
+    log_msg('  //jg unkeep <item name>     - Remove an item from always_keep')
+    log_msg('  //jg file <JOB> <file>      - Map a job to a custom GearSwap .lua filename')
+    log_msg('  //jg maxinv [number]        - Set inventory count threshold to flush to wardrobes (default 60)')
+    log_msg('  //jg stop                   - Cancel an in-progress run')
 end
 
 local function handle_command(...)
@@ -1260,19 +1332,19 @@ local function handle_command(...)
         save_retrieved_log({})
         log_ok('Cleared retrieved-gear log.')
     elseif cmd == 'preview' or cmd == 'check' or cmd == 'dry' then
-        local job = get_default_job(args[2])
-        if not job then log_err('Could not determine job.'); return end
-        show_preview(job)
+        local jobs = parse_job_list(args, 2)
+        if #jobs == 0 then log_err('Could not determine job.'); return end
+        show_preview(jobs)
     elseif cmd == 'get' or cmd == 'pull' or cmd == 'retrieve' then
-        local job = get_default_job(args[2])
-        if not job then log_err('Could not determine job.'); return end
-        start_job(job, 'retrieve')
+        local jobs = parse_job_list(args, 2)
+        if #jobs == 0 then log_err('Could not determine job.'); return end
+        start_job(jobs, 'retrieve')
     elseif cmd == 'return' or cmd == 'store' or cmd == 'put' then
         start_job(nil, 'return')
     elseif cmd == 'storeall' then
-        local job = get_default_job(args[2])
-        if not job then log_err('Could not determine job.'); return end
-        start_job(job, 'storeall')
+        local jobs = parse_job_list(args, 2)
+        if #jobs == 0 then log_err('Could not determine job.'); return end
+        start_job(jobs, 'storeall')
     elseif cmd == 'keep' then
         if #args < 2 then
             local list = {}
@@ -1313,6 +1385,19 @@ local function handle_command(...)
         settings.always_keep = new_list
         settings:save()
         log_msg(removed and ('Removed from always_keep: ' .. nm) or ('Not found in always_keep: ' .. nm))
+    elseif cmd == 'maxinv' then
+        if #args < 2 then
+            log_msg('inv_wardrobe_threshold: ' .. tostring(tonumber(settings.inv_wardrobe_threshold) or 60))
+        else
+            local n = tonumber(args[2])
+            if not n or n < 10 or n > 79 then
+                log_err('Usage: //jg maxinv <10-79> (default 60)')
+                return
+            end
+            settings.inv_wardrobe_threshold = math.floor(n)
+            settings:save()
+            log_ok(('Set inv_wardrobe_threshold to %d.'):format(settings.inv_wardrobe_threshold))
+        end
     elseif cmd == 'file' then
         local job = (args[2] or ''):upper()
         local fname = args[3]
@@ -1325,11 +1410,13 @@ local function handle_command(...)
         settings:save()
         log_ok(('Mapped %s -> %s'):format(job, fname))
     elseif cmd == '' then
-        local job = get_default_job(nil)
-        if not job then log_err('Could not detect current job.'); return end
-        start_job(job, 'both')
+        local jobs = parse_job_list(args, 1)
+        if #jobs == 0 then log_err('Could not detect current job.'); return end
+        start_job(jobs, 'both')
     else
-        start_job(cmd, 'both')
+        local jobs = parse_job_list(args, 1)
+        if #jobs == 0 then log_err('Could not determine job.'); return end
+        start_job(jobs, 'both')
     end
 end
 
